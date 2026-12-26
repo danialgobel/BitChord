@@ -1427,7 +1427,7 @@ impl Backend {
             let (this, id, track) = (this.clone(), id.clone(), track.clone());
             let format = format.clone();
             Box::pin(async move {
-                let s = this.resolve_from(source, &id, format.clone(), track.as_ref()).await?;
+                let s = this.resolve_from(source, &id, format.clone(), track.as_ref(), true).await?;
                 // The buffer is laid out for the format it started with.
                 anyhow::ensure!(s.format == format, "the stream changed format");
                 Ok(s.url)
@@ -1499,26 +1499,26 @@ impl Backend {
             && let Some(session) = self.api.account()
             && self.is_premium(&session).await
         {
-            match self.resolve_from(Source::WebMusic, video_id, stream::Format::Aac, None).await {
+            match self.resolve_from(Source::WebMusic, video_id, stream::Format::Aac, None, false).await {
                 Ok(s) => return Ok((Source::WebMusic, s)),
                 // Not fatal: the usual 128 kbps stream still plays.
                 Err(e) => log::warn!("high quality stream failed for {video_id} ({e:#}); using standard quality"),
             }
         }
         let opus = if best { stream::Format::Aac } else { stream::Format::Opus };
-        match self.resolve_from(Source::VisionOs, video_id, opus, None).await {
+        match self.resolve_from(Source::VisionOs, video_id, opus, None, false).await {
             Ok(s) => Ok((Source::VisionOs, s)),
             // Age-restricted or Premium-only: only signed-in web players get it.
             Err(e) if needs_account(&e) => {
                 log::info!("{video_id} needs a signed-in player ({e:#})");
                 let session = self.api.account().ok_or_else(|| anyhow::anyhow!("sign in to play this song"))?;
                 if self.is_premium(&session).await {
-                    match self.resolve_from(Source::WebMusic, video_id, stream::Format::Aac, None).await {
+                    match self.resolve_from(Source::WebMusic, video_id, stream::Format::Aac, None, false).await {
                         Ok(s) => return Ok((Source::WebMusic, s)),
                         Err(e) => log::warn!("web music player failed ({e:#}); using yt-dlp"),
                     }
                 }
-                Ok((Source::YtDlp, self.resolve_from(Source::YtDlp, video_id, stream::Format::Aac, None).await?))
+                Ok((Source::YtDlp, self.resolve_from(Source::YtDlp, video_id, stream::Format::Aac, None, false).await?))
             }
             Err(e) => Err(e),
         }
@@ -1526,7 +1526,9 @@ impl Backend {
 
     /// `format`: the container the caller needs (the visionOS player picks Opus or AAC
     /// from it). The hi-res source re-resolves by searching for `track` again.
-    async fn resolve_from(&self, source: Source, video_id: &str, format: stream::Format, track: Option<&Track>) -> anyhow::Result<ResolvedStream> {
+    /// `fresh`: fetch a new visitor ID first (set after a stream 403, since YouTube can
+    /// flag a cached visitor ID and cut off byte ranges past ~1 MiB).
+    async fn resolve_from(&self, source: Source, video_id: &str, format: stream::Format, track: Option<&Track>, fresh: bool) -> anyhow::Result<ResolvedStream> {
         let plain = |s: innertube::Stream, ua: &str| ResolvedStream {
             url: s.url,
             size: s.size,
@@ -1539,7 +1541,7 @@ impl Backend {
             data: None,
         };
         Ok(match source {
-            Source::VisionOs => plain(self.visionos_stream(video_id, format == stream::Format::Opus).await?, innertube::UA),
+            Source::VisionOs => plain(self.visionos_stream(video_id, format == stream::Format::Opus, fresh).await?, innertube::UA),
             Source::WebMusic => {
                 let session = self.api.account().ok_or_else(|| anyhow::anyhow!("signed out"))?;
                 plain(session.audio_stream(&self.http(), &self.jsc, video_id).await?, webmusic::UA)
@@ -1641,17 +1643,18 @@ impl Backend {
         }
     }
 
-    async fn visionos_stream(&self, video_id: &str, opus: bool) -> anyhow::Result<innertube::Stream> {
-        let vd = self.api.visitor_data(false).await?;
+    async fn visionos_stream(&self, video_id: &str, opus: bool, fresh: bool) -> anyhow::Result<innertube::Stream> {
+        let vd = self.api.visitor_data(fresh).await?;
         match innertube::audio_stream(&self.http(), video_id, &vd, opus).await {
             Ok(s) => Ok(s),
             Err(e) if needs_account(&e) => Err(e),
-            Err(e) => {
+            Err(e) if !fresh => {
                 // A stale/flagged visitor ID is the usual cause; retry once with a fresh one.
                 log::info!("visionOS player: {e:#}; retrying with new visitor data");
                 let vd = self.api.visitor_data(true).await?;
                 innertube::audio_stream(&self.http(), video_id, &vd, opus).await
             }
+            Err(e) => Err(e),
         }
     }
 

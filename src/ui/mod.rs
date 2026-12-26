@@ -588,17 +588,19 @@ impl App {
         // Before any request: a song started at launch (dev hooks) must see this setting.
         backend.set_high_quality(get("high_quality").is_none_or(|v| v == "1"));
         // Before any request: a song started at launch must see the hi-res source too.
-        let default_hires = ["http://127.0.0.1:8765", "https://rezenonance.onrender.com/manifest.json"];
+        let default_hires = ["http://127.0.0.1:8765"];
         let hires_sources: Vec<String> = match get("hires_source") {
             None => default_hires.iter().map(|&s| s.to_string()).collect(),
             Some(ref s) if s.trim().is_empty() => default_hires.iter().map(|&s| s.to_string()).collect(),
             Some(s) => {
-                let mut list: Vec<String> = s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
+                let mut list: Vec<String> = s
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.contains("rezenonance.onrender.com"))
+                    .map(str::to_owned)
+                    .collect();
                 if !list.iter().any(|u| u.contains("127.0.0.1:8765")) {
                     list.insert(0, "http://127.0.0.1:8765".to_string());
-                }
-                if !list.iter().any(|u| u.contains("rezenonance.onrender.com")) {
-                    list.push("https://rezenonance.onrender.com/manifest.json".to_string());
                 }
                 list
             }
